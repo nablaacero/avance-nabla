@@ -75,6 +75,16 @@ window.CONFIG = {
   // true = la misma casilla también oculta tornillos, tuercas y arandelas
   ocultarTornillos: true,
 
+  // --- Cambio de marca ---
+  // Se lee el Excel de revisión de planos más reciente de esta carpeta («…Revision_Planos…xlsm»):
+  // si producción reportó con una marca vieja (ej. CL8112), el avance se suma a la marca vigente
+  // (CL8108) y esas piezas se pintan con colorMarcaAnterior. En la tabla aparece «antes CL8112».
+  usarCambiosMarca: true,
+  carpetaRevision: "5_FAB/5.3_LISTADOS",
+  patronRevision: "revisi[oó]n[ _-]*planos",
+  pintarMarcaAnterior: true,
+  colorMarcaAnterior: "#8E44AD",      // morado
+
   // Actualización automática mientras el panel está abierto (minutos, 0 = no)
   autoActualizarMin: 5
 };

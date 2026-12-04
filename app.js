@@ -460,6 +460,122 @@
     };
   }
 
+  // ------------------------------------------------------------ cambio de marca (Excel de revisión de planos)
+  // De «Revision_Planos_PDF» (5.3_LISTADOS) se leen las marcas viejas y su marca vigente:
+  //  · hoja Resultado: observación «… CAMBIO DE MARCA → CL8108» (marca vieja = la de la fila)
+  //                    y «CAMBIO DE MARCA: viene de VT8020 / antes cf168» (marca vigente = la de la fila)
+  //  · hoja «Historial de marcas»: columnas Marca y «Buscar ahora en»
+  var cambiosMarca = {}, antesDe = {}, viaAntes = {}, archivoCambios = "", cubAntes = [];
+  function anotarCambio(vieja, nueva, reemplaza) {
+    vieja = L.normalizarMarca(vieja); nueva = L.normalizarMarca(nueva);
+    if (!vieja || !nueva || vieja === nueva) return;
+    if (reemplaza) cambiosMarca[vieja] = nueva;
+    if ((antesDe[nueva] = antesDe[nueva] || []).indexOf(vieja) < 0) antesDe[nueva].push(vieja);
+  }
+  function resolverMarca(m) {
+    var n = m, k = 0;
+    while (cambiosMarca[n] && k++ < 6) n = cambiosMarca[n];
+    return n;
+  }
+  async function leerCambiosMarca() {
+    cambiosMarca = {}; antesDe = {}; archivoCambios = "";
+    if (C.usarCambiosMarca === false) return;
+    // con archivo de la computadora o SharePoint solo se usa si ya hay permiso de Trimble Connect (no se pide aquí)
+    if ($("fuente").value !== "tc" && !tokTC) return;
+    try {
+      var tk = await tokenTC();
+      var proy = await API.project.getProject();
+      var info = await asegurarBase(tk, proy.id);
+      var carpeta = info.rootId, partes = (C.carpetaRevision || "5_FAB/5.3_LISTADOS").split("/").filter(Boolean);
+      for (var i = 0; i < partes.length; i++) {
+        var items = await tc("/folders/" + carpeta + "/items", tk);
+        var f = (items || []).filter(function (x) { return String(x.type).toUpperCase() === "FOLDER" && norm(x.name) === norm(partes[i]); })[0];
+        if (!f) return;
+        carpeta = f.id;
+      }
+      var re = new RegExp(C.patronRevision || "revisi[oó]n[ _-]*planos", "i");
+      var arch = (await tc("/folders/" + carpeta + "/items", tk) || []).filter(function (x) {
+        return String(x.type).toUpperCase() === "FILE" && /\.(xlsx|xlsm)$/i.test(x.name || "") && re.test(norm(x.name));
+      });
+      if (!arch.length) return;
+      var fecha = function (x) { return Date.parse(x.modifiedOn || x.modified || x.createdOn || 0) || 0; };
+      arch.sort(function (x, y) { return fecha(y) - fecha(x); });
+      var du = await tc("/files/fs/" + arch[0].id + "/downloadurl", tk);
+      var resp = await fetch(du.url || du.downloadUrl || du);
+      if (!resp.ok) return;
+      var wb = XLSX.read(new Uint8Array(await resp.arrayBuffer()), { type: "array" });
+      leerCambiosLibro(wb);
+      archivoCambios = arch[0].name;
+    } catch (e) { /* sin el Excel de revisión de planos el avance se colorea igual */ }
+  }
+  function leerCambiosLibro(wb) {
+    wb.SheetNames.forEach(function (sn) {
+      var m = XLSX.utils.sheet_to_json(wb.Sheets[sn], { header: 1, raw: true, defval: "" });
+      var h = -1, cM = -1, cO = -1, cD = -1;
+      for (var r = 0; r < Math.min(m.length, 60) && h < 0; r++) {
+        var fila = (m[r] || []).map(norm);
+        var im = fila.indexOf("marca");
+        if (im < 0) continue;
+        var io = -1, id = -1;
+        fila.forEach(function (v, j) { if (/^observ/.test(v)) io = j; if (/^buscar ahora/.test(v)) id = j; });
+        if (io >= 0 || id >= 0) { h = r; cM = im; cO = io; cD = id; }
+      }
+      if (h < 0) return;
+      for (var k = h + 1; k < m.length; k++) {
+        var row = m[k] || [], marcas = String(row[cM] || "").split("/").map(function (t) { return L.normalizarMarca(t); }).filter(Boolean);
+        if (!marcas.length) continue;
+        if (cD >= 0 && String(row[cD] || "").trim()) anotarCambio(marcas[0], String(row[cD]).trim(), true);
+        if (cO >= 0) {
+          var ob = String(row[cO] || "");
+          var a = ob.match(/CAMBIO DE MARCA\s*(?:→|->)\s*([A-Za-z0-9]+)/i);
+          if (a) anotarCambio(marcas[0], a[1], true);
+          var b = ob.match(/CAMBIO DE MARCA:\s*(?:viene de|antes)\s+([A-Za-z0-9]+)/i);
+          if (b) anotarCambio(b[1], marcas[0], false);
+        }
+      }
+    });
+  }
+  // los registros de avance hechos con una marca vieja pasan a la marca vigente (si la vieja ya no está en el modelo)
+  function reasignarMarcasViejas(lista) {
+    viaAntes = {};
+    var n = 0;
+    var out = lista.map(function (f) {
+      var v = L.normalizarMarca(f.marca);
+      if (!v || !cambiosMarca[v] || (indice && indice[v])) return f;
+      var nueva = resolverMarca(v);
+      if (!nueva || nueva === v) return f;
+      n++;
+      var va = viaAntes[nueva] = viaAntes[nueva] || { de: {}, porEtapa: {} };
+      va.de[v] = 1;
+      var e = norm(f.etapa || "despacho");
+      va.porEtapa[e] = (va.porEtapa[e] || 0) + (Number(String(f.cantidad || "0").replace(",", ".")) || 0);
+      return Object.assign({}, f, { marca: nueva, marcaAntes: v });
+    });
+    Object.keys(viaAntes).forEach(function (m) {
+      var va = viaAntes[m];
+      va.piezas = Math.round(Math.max.apply(null, Object.keys(va.porEtapa).map(function (k) { return va.porEtapa[k]; }).concat([0])));
+      Object.keys(va.de).forEach(function (v) { if ((antesDe[m] = antesDe[m] || []).indexOf(v) < 0) antesDe[m].push(v); });
+    });
+    reasignarMarcasViejas.n = n;
+    return out;
+  }
+  function etiquetaAntes(m) {
+    var a = antesDe[m];
+    if (!a || !a.length) return "";
+    var col = viaAntes[m] ? (C.colorMarcaAnterior || "#8E44AD") : "#6b7280";
+    return '<div style="font-size:10.5px;color:' + col + '" title="' + (viaAntes[m] ? "Hay avance reportado con la marca anterior" : "Cambio de marca") + '">antes ' + a.join(", ") + "</div>";
+  }
+  function coincideFiltro(m, f) {
+    return !f || m.indexOf(f) >= 0 || (antesDe[m] || []).some(function (v) { return v.indexOf(f) >= 0; });
+  }
+  function avisoViejas(f) {
+    if (!f) return "";
+    var v = Object.keys(cambiosMarca).filter(function (x) { return x.indexOf(f) >= 0; }).slice(0, 8);
+    return v.length ? '<div class="aviso" style="background:#f3e8fa;border-color:#d7bde2;color:#5b2c6f">' + v.map(function (x) {
+      return "<b>" + x + "</b> ya no existe: ahora es <b>" + resolverMarca(x) + "</b>";
+    }).join("<br>") + "</div>" : "";
+  }
+
   async function colorear(soloReleer) {
     if (!API) return;
     ocupado(true);
@@ -475,6 +591,8 @@
       }
       var fu = $("fuente").value;
       filas = fu === "sp" ? await leerSharePoint() : fu === "tc" ? await leerTrimble() : await leerArchivo();
+      await leerCambiosMarca();
+      filas = reasignarMarcasViejas(filas);
       var sumas = L.sumarAvance(filas, proyecto, C.etapas);
       datosEnv = L.sumarEnvios(filas, proyecto);
       var envios = datosEnv.envios, nE = envios.length;
@@ -486,6 +604,7 @@
       var colores = [C.colorSinAvance].concat(C.etapas.map(function (e) { return e.color; }));
       var cubetas = colores.map(function () { return []; });
       var resumen = [], ocultas = [], visibles = [], modo = modoSec();
+      cubAntes = [];
       if (modo !== "todo" && C.ocultarTornillos !== false) Array.prototype.push.apply(ocultas, tornillos);
       Object.keys(indice).sort().forEach(function (m) {
         if (oculta(m)) { if (modo === "sin") Array.prototype.push.apply(ocultas, indice[m]); return; }
@@ -497,6 +616,11 @@
         var pos = 0, kg = rep.map(function () { return 0; }), kgTot = 0;
         for (var b = rep.length - 1; b >= 0; b--) {
           for (var q = 0; q < rep[b]; q++) { var it = inst[pos++]; cubetas[b].push(it); kg[b] += it.peso || 0; kgTot += it.peso || 0; }
+        }
+        // avance reportado con una marca anterior: esas piezas (las más avanzadas) se marcan aparte
+        if (viaAntes[m]) {
+          var conAv = inst.length - rep[0], nAnt = Math.min(viaAntes[m].piezas || 0, conAv);
+          for (var qa = 0; qa < nAnt; qa++) cubAntes.push(inst[qa]);
         }
         resumen.push({ marca: m, total: inst.length, rep: rep, kg: kg, kgTot: kgTot, reportado: !!sumas[m] });
         // por envío: en orden correlativo, el envío más antiguo toma las primeras piezas del orden elegido
@@ -522,6 +646,8 @@
       for (var c = 0; c < colores.length; c++) {
         if (cubetas[c].length) await API.viewer.setObjectState(selector(cubetas[c]), { color: L.rgba(colores[c], 255) });
       }
+      if (!porEnvio && cubAntes.length && C.pintarMarcaAnterior !== false)
+        await API.viewer.setObjectState(selector(cubAntes), { color: L.rgba(C.colorMarcaAnterior || "#8E44AD", 255) });
       if (porEnvio) resumen = envRes.slice().sort(function (x, y) {
         if (!!x.ultimo !== !!y.ultimo) return x.ultimo ? -1 : 1;
         if (x.ultimo !== y.ultimo) return Number(y.ultimo) - Number(x.ultimo);
@@ -547,7 +673,8 @@
           "</b><br><span>" + (fu === "sp" ? "fecha del " : "fecha del archivo ") + ultimoArchivo + "</span>"
         : (ultimoArchivo ? "Archivo: " + ultimoArchivo : "");
       estado("Leído a las " + hora + " · " + resumen.length + " marcas en el modelo" +
-        textoFiltro() + " · " + filas.length + " registros.");
+        textoFiltro() + " · " + filas.length + " registros" +
+        (reasignarMarcasViejas.n ? " · " + reasignarMarcasViejas.n + " con marca anterior (pasados a la marca vigente)" : "") + ".");
       programarAuto();
     } catch (e) {
       estado(e.message || String(e), true);
@@ -718,6 +845,16 @@
             '"></span></div><span class="vl">' + p.toFixed(1) + "% · " + ton(alc[i]) + " t · " + alcPz[i] + " pzas</span></div>";
         }).join("");
     }
+    if (ultimo && Object.keys(viaAntes).length) {
+      var kgA = cubAntes.reduce(function (a, x) { return a + (x.peso || 0); }, 0);
+      var ej = Object.keys(viaAntes).slice(0, 3).map(function (m) { return Object.keys(viaAntes[m].de).join("/") + " → " + m; }).join(", ");
+      html += '<table class="ley" style="margin-top:6px"><tbody><tr><td><span class="sw" style="background:' + (C.colorMarcaAnterior || "#8E44AD") +
+        '"></span>Avance reportado con marca anterior</td><td class="num">' + cubAntes.length + '</td><td class="num">' + ton(kgA) +
+        '</td><td class="num"></td><td class="accs">' + (cubAntes.length ? '<button class="ico" data-ant="0" title="Seleccionar en el modelo">' + ICO_SEL +
+        '</button><button class="ico" data-ant="1" title="Mostrar solo estas piezas">' + ICO_OJO + "</button>" : "") + "</td></tr></tbody></table>" +
+        '<div class="nota" style="display:block">Producción reportó con la marca del plano viejo; el avance se sumó a la marca vigente (' + ej +
+        (Object.keys(viaAntes).length > 3 ? "…" : "") + "). Datos de " + (archivoCambios || "la revisión de planos") + ".</div>";
+    }
     if (ultimo) html += '<div class="nota">' + ICO_SEL + " selecciona en el modelo · " + ICO_OJO + " muestra solo esa etapa</div>";
     $("leyenda").innerHTML = html;
     $("encTabla").innerHTML = "<th>Marca</th><th class='num'>Pzas</th><th class='num'>Ton</th>" +
@@ -732,7 +869,7 @@
     var f = $("filtro").value.trim().toUpperCase();
     var colores = ultimo.colores;
     if (ultimo.porEnvio) {
-      $("cuerpo").innerHTML = ultimo.resumen.filter(function (r) { return !f || r.marca.indexOf(f) >= 0; })
+      $("cuerpo").innerHTML = ultimo.resumen.filter(function (r) { return coincideFiltro(r.marca, f); })
         .map(function (r) {
           var env = r.total - r.rep[0];
           var barra = r.rep.map(function (v, i) {
@@ -740,16 +877,16 @@
           });
           barra = barra.slice(1).concat(barra[0]).join("");
           return '<tr class="click" data-m="' + r.marca + '"' + (env > 0 ? "" : ' style="color:#9ca3af"') + ' title="Envíos: ' +
-            (r.envios.join(", ") || "ninguno") + '"><td>' + r.marca + "</td><td class='num'>" + r.total + "</td><td class='num'>" +
+            (r.envios.join(", ") || "ninguno") + '"><td>' + r.marca + etiquetaAntes(r.marca) + "</td><td class='num'>" + r.total + "</td><td class='num'>" +
             (r.kgTot ? ton(r.kgTot) : "") + "</td><td class='num'>" + (env || "") + "</td><td class='num'" +
             (r.ultimo === envSel ? " style='color:" + COLOR_ENV_SEL + ";font-weight:700'" : "") + ">" + (r.ultimo || "") +
             '</td><td><div class="barra">' + barra + "</div></td></tr>";
         }).join("");
-      $("noEncontradas").innerHTML = ultimo.noEnc.length
-        ? '<div class="aviso">Enviadas según el archivo pero no encontradas en los modelos cargados: ' + ultimo.noEnc.join(", ") + "</div>" : "";
+      $("noEncontradas").innerHTML = avisoViejas(f) + (ultimo.noEnc.length
+        ? '<div class="aviso">Enviadas según el archivo pero no encontradas en los modelos cargados: ' + ultimo.noEnc.join(", ") + "</div>" : "");
       return;
     }
-    $("cuerpo").innerHTML = ultimo.resumen.filter(function (r) { return !f || r.marca.indexOf(f) >= 0; })
+    $("cuerpo").innerHTML = ultimo.resumen.filter(function (r) { return coincideFiltro(r.marca, f); })
       .map(function (r) {
         var alc = []; var acum = 0;
         for (var i = r.rep.length - 1; i >= 1; i--) { acum += r.rep[i]; alc[i - 1] = acum; }
@@ -758,13 +895,13 @@
         });
         barra = barra.slice(1).reverse().concat(barra[0]).join("");
         return '<tr class="click" data-m="' + r.marca + '"' + (r.total - r.rep[0] > 0 ? "" : ' style="color:#9ca3af"') + '><td>' +
-          r.marca + "</td><td class='num'>" + r.total + "</td><td class='num'>" + (r.kgTot ? ton(r.kgTot) : "") + "</td>" +
+          r.marca + etiquetaAntes(r.marca) + "</td><td class='num'>" + r.total + "</td><td class='num'>" + (r.kgTot ? ton(r.kgTot) : "") + "</td>" +
           alc.map(function (v) { return "<td class='num'>" + (v || "") + "</td>"; }).join("") +
           '<td><div class="barra">' + barra + "</div></td></tr>";
       }).join("");
-    $("noEncontradas").innerHTML = ultimo.noEnc.length
-      ? '<div class="aviso">Reportadas en SharePoint pero no encontradas en los modelos cargados: ' + ultimo.noEnc.join(", ") + "</div>"
-      : "";
+    $("noEncontradas").innerHTML = avisoViejas(f) + (ultimo.noEnc.length
+      ? '<div class="aviso">Reportadas pero no encontradas en los modelos cargados: ' + ultimo.noEnc.join(", ") + "</div>"
+      : "");
   }
 
   async function seleccionarEtapa(i, solo) {
@@ -890,6 +1027,7 @@
     if (b.dataset.sel !== undefined) return seleccionarEtapa(+b.dataset.sel, false);
     if (b.dataset.solo !== undefined) return seleccionarEtapa(+b.dataset.solo, true);
     if (b.dataset.gsel !== undefined) { var g = ultimo.grupos[+b.dataset.gsel]; return seleccionarLista(g.lst, false, g.nombre.replace(/<[^>]+>/g, "")); }
+    if (b.dataset.ant !== undefined) return seleccionarLista(cubAntes, b.dataset.ant === "1", "avance con marca anterior");
     if (b.dataset.gsolo !== undefined) { var g2 = ultimo.grupos[+b.dataset.gsolo]; return seleccionarLista(g2.lst, true, g2.nombre.replace(/<[^>]+>/g, "")); }
   });
   $("cuerpo").addEventListener("click", function (ev) {
