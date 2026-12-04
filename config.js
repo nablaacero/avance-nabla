@@ -82,8 +82,9 @@ window.CONFIG = {
   usarCambiosMarca: true,
   carpetaRevision: "5_FAB/5.3_LISTADOS",
   patronRevision: "revisi[oó]n[ _-]*planos",
-  pintarMarcaAnterior: true,
-  colorMarcaAnterior: "#8E44AD",      // morado
+  pintarCambioMarca: true,            // valor inicial de la casilla «Pintar en el modelo» del panel
+  colorMarcaAnterior: "#8E44AD",      // morado oscuro: avance reportado con la marca vieja
+  colorCambioMarca: "#C39BD3",        // morado claro: marca vigente que viene de otra marca
 
   // Actualización automática mientras el panel está abierto (minutos, 0 = no)
   autoActualizarMin: 5
