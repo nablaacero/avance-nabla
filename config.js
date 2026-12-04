@@ -85,6 +85,7 @@ window.CONFIG = {
   pintarCambioMarca: true,            // valor inicial de la casilla «Pintar en el modelo» del panel
   colorMarcaAnterior: "#8E44AD",      // morado oscuro: avance reportado con la marca vieja
   colorCambioMarca: "#C39BD3",        // morado claro: marca vigente que viene de otra marca
+  colorEnviado: "#2E75D6",            // «Colorear por: Enviado» (todo lo despachado en un color)
 
   // Actualización automática mientras el panel está abierto (minutos, 0 = no)
   autoActualizarMin: 5

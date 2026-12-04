@@ -466,9 +466,17 @@
   //                    y «CAMBIO DE MARCA: viene de VT8020 / antes cf168» (marca vigente = la de la fila)
   //  · hoja «Historial de marcas»: columnas Marca y «Buscar ahora en»
   var cambiosMarca = {}, antesDe = {}, viaAntes = {}, archivoCambios = "", cubAntes = [], cubCambio = [], ultimasSumas = {};
+  function idxDespacho() {
+    for (var i = C.etapas.length - 1; i >= 0; i--) if (/despach|env/i.test(C.etapas[i].nombre)) return i;
+    return C.etapas.length - 1;
+  }
   function verCambios() { var v = leerLocal("pintarCambios"); return v === null ? C.pintarCambioMarca !== false : v === "1"; }
+  var tipoDe = {}, textoDe = {};   // marca -> PIEZA / ENSAMBLE · marca como está escrita (bc66, CL8112)
   function anotarCambio(vieja, nueva, reemplaza) {
+    var v0 = String(vieja || "").trim(), n0 = String(nueva || "").trim();
     vieja = L.normalizarMarca(vieja); nueva = L.normalizarMarca(nueva);
+    if (v0 && !textoDe[vieja]) textoDe[vieja] = v0;
+    if (n0 && !textoDe[nueva]) textoDe[nueva] = n0;
     if (!vieja || !nueva || vieja === nueva) return;
     if (reemplaza) cambiosMarca[vieja] = nueva;
     if ((antesDe[nueva] = antesDe[nueva] || []).indexOf(vieja) < 0) antesDe[nueva].push(vieja);
@@ -479,7 +487,7 @@
     return n;
   }
   async function leerCambiosMarca() {
-    cambiosMarca = {}; antesDe = {}; archivoCambios = "";
+    cambiosMarca = {}; antesDe = {}; archivoCambios = ""; tipoDe = {}; textoDe = {};
     if (C.usarCambiosMarca === false) return;
     // con archivo de la computadora o SharePoint solo se usa si ya hay permiso de Trimble Connect (no se pide aquí)
     if ($("fuente").value !== "tc" && !tokTC) return;
@@ -512,19 +520,27 @@
   function leerCambiosLibro(wb) {
     wb.SheetNames.forEach(function (sn) {
       var m = XLSX.utils.sheet_to_json(wb.Sheets[sn], { header: 1, raw: true, defval: "" });
-      var h = -1, cM = -1, cO = -1, cD = -1;
+      var h = -1, cM = -1, cO = -1, cD = -1, cT = -1;
       for (var r = 0; r < Math.min(m.length, 60) && h < 0; r++) {
         var fila = (m[r] || []).map(norm);
         var im = fila.indexOf("marca");
         if (im < 0) continue;
         var io = -1, id = -1;
         fila.forEach(function (v, j) { if (/^observ/.test(v)) io = j; if (/^buscar ahora/.test(v)) id = j; });
-        if (io >= 0 || id >= 0) { h = r; cM = im; cO = io; cD = id; }
+        if (io >= 0 || id >= 0) { h = r; cM = im; cO = io; cD = id; cT = fila.indexOf("tipo"); }
       }
       if (h < 0) return;
       for (var k = h + 1; k < m.length; k++) {
         var row = m[k] || [], marcas = String(row[cM] || "").split("/").map(function (t) { return L.normalizarMarca(t); }).filter(Boolean);
         if (!marcas.length) continue;
+        if (cT >= 0) {
+          var tp = /PIEZA/i.test(String(row[cT])) ? "Pieza" : /ENSAMBLE|UNICA|ÚNICA/i.test(String(row[cT])) ? "Ensamble" : "";
+          if (tp) String(row[cM] || "").split("/").forEach(function (t, j) {
+            var mm = L.normalizarMarca(t); if (!mm) return;
+            if (!tipoDe[mm]) tipoDe[mm] = /ÚNICA|UNICA/i.test(String(row[cT])) ? (j ? "Pieza" : "Ensamble") : tp;
+            if (!textoDe[mm]) textoDe[mm] = String(t).trim();
+          });
+        }
         if (cD >= 0 && String(row[cD] || "").trim()) anotarCambio(marcas[0], String(row[cD]).trim(), true);
         if (cO >= 0) {
           var ob = String(row[cO] || "");
@@ -577,36 +593,119 @@
     }).join("<br>") + "</div>" : "";
   }
 
-  // Excel con las marcas que cambiaron: marca anterior, marca vigente, tipo de cambio y su avance
-  function excelCambios() {
+  // Excel de cambios de marca con formato (ExcelJS se carga solo al presionar el botón)
+  function cargarLib(src, global) {
+    return new Promise(function (ok, mal) {
+      if (window[global]) return ok();
+      var s = document.createElement("script"); s.src = src;
+      s.onload = function () { ok(); }; s.onerror = function () { mal(new Error("No se pudo cargar " + src)); };
+      document.head.appendChild(s);
+    });
+  }
+  function filasCambios() {
     var envDe = function (m) { return datosEnv && datosEnv.porMarca[m] ? datosEnv.porMarca[m].map(function (x) { return x.envio + " (" + x.q + ")"; }).join(", ") : ""; };
-    var filasX = [];
+    var iDesp = idxDespacho(), out = [];
     Object.keys(antesDe).sort().forEach(function (nueva) {
       antesDe[nueva].forEach(function (vieja) {
-        var s = ultimasSumas[nueva] || [], va = viaAntes[nueva], conVieja = va && va.de[vieja];
-        var fila = {
-          "Marca anterior": vieja,
-          "Marca vigente": nueva,
-          "Tipo de cambio": cambiosMarca[vieja] ? "La marca anterior ya no existe (renombrada o sumada)" : "Marca partida (la anterior sigue vigente)",
-          "Piezas en el modelo": indice && indice[nueva] ? indice[nueva].length : 0,
-          "En el modelo": indice && indice[nueva] ? "Sí" : "No"
-        };
-        C.etapas.forEach(function (e, i) { fila[e.nombre + " (reportado)"] = Math.round(s[i] || 0); });
-        fila["Reportado con la marca anterior"] = conVieja ? Object.keys(va.porEtapa).map(function (k) { return k + ": " + va.porEtapa[k]; }).join(", ") : "";
-        fila["Envíos"] = envDe(nueva);
-        filasX.push(fila);
+        var s = ultimasSumas[nueva] || [], va = viaAntes[nueva], conVieja = !!(va && va.de[vieja]);
+        var renombrada = !!cambiosMarca[vieja], nMod = indice && indice[nueva] ? indice[nueva].length : 0;
+        var desp = Math.round(s[iDesp] || 0), tipo = tipoDe[nueva] || tipoDe[vieja] || (nMod ? "Ensamble" : "");
+        var tv = textoDe[vieja] || vieja, tn = textoDe[nueva] || nueva;
+        out.push({
+          vieja: tv, nueva: tn, clase: tipo, orden: (conVieja ? 0 : 1) * 10 + (tipo === "Pieza" ? 1 : 0),
+          tipo: renombrada ? "Marca anterior eliminada" : "Marca partida",
+          queHacer: renombrada ? "El plano de " + tv + " ya no es válido: usar el plano de " + tn + "."
+                               : "Parte de " + tv + " ahora es " + tn + "; " + tv + " sigue vigente con menos piezas.",
+          enModelo: nMod, etapas: C.etapas.map(function (e, i) { return Math.round(s[i] || 0); }),
+          conVieja: conVieja ? Object.keys(va.porEtapa).map(function (k) { return k.charAt(0).toUpperCase() + k.slice(1) + ": " + va.porEtapa[k]; }).join(", ") : "",
+          envios: envDe(nueva),
+          estado: !nMod ? (tipo === "Pieza" ? "Pieza (se envía con su ensamble)" : "No está en los modelos cargados")
+                : desp >= nMod ? "Enviado completo" : desp > 0 ? "Enviado parcial (" + desp + " de " + nMod + ")" : "Sin enviar"
+        });
       });
     });
+    out.sort(function (a, b) { return a.orden - b.orden || String(a.nueva).localeCompare(String(b.nueva), "es", { numeric: true }); });
+    return out;
+  }
+  async function excelCambios() {
+    var filasX = filasCambios();
     if (!filasX.length) { estado("No hay cambios de marca para exportar.", true); return; }
-    var wb = XLSX.utils.book_new(), ws = XLSX.utils.json_to_sheet(filasX);
-    ws["!cols"] = Object.keys(filasX[0]).map(function (k) { return { wch: Math.max(12, Math.min(48, k.length + 2)) }; });
-    ws["!autofilter"] = { ref: ws["!ref"] };
-    XLSX.utils.book_append_sheet(wb, ws, "Cambios de marca");
-    var nombre = "Cambios_de_marca_" + ($("proyecto").value.trim() || "proyecto") + "_" + new Date().toISOString().slice(0, 10) + ".xlsx";
+    estado("Preparando el Excel de cambios de marca…");
     try {
-      XLSX.writeFile(wb, nombre);
-      estado("Descargado " + nombre + " · " + filasX.length + " cambios de marca.");
-    } catch (e) { estado("No se pudo descargar el Excel: " + (e.message || e), true); }
+      await cargarLib("exceljs.min.js?v=1.23", "ExcelJS");
+      await cargarLib("logo-nabla.js?v=1.23", "LOGO_NABLA");
+    } catch (e) { estado(e.message, true); return; }
+    var AZUL = "FF1F3864", NAR = "FFE8622C", MOR = "FFE4D7F0", MORT = "FF5B2C6F", GRIS = "FF6B7280";
+    var wb = new ExcelJS.Workbook(); wb.creator = "NABLA Acero · Avance de producción";
+    var ws = wb.addWorksheet("Cambios de marca", { views: [{ state: "frozen", ySplit: 9, showGridLines: false }],
+      pageSetup: { orientation: "landscape", fitToPage: true, fitToWidth: 1, fitToHeight: 0, paperSize: 1, margins: { left: .3, right: .3, top: .4, bottom: .4, header: .2, footer: .2 } } });
+    var cols = [["#", 5], ["Marca anterior", 15], ["Marca vigente", 15], ["Pieza / ensamble", 11], ["Tipo de cambio", 22], ["Qué hacer", 52], ["Pzas en el modelo", 11]]
+      .concat(C.etapas.map(function (e) { return [e.nombre + " (reportado)", 12]; }))
+      .concat([["Reportado con la marca anterior", 26], ["Envíos", 22], ["Estado del envío", 30]]);
+    cols.forEach(function (c, i) { ws.getColumn(i + 1).width = c[1]; });
+    var nC = cols.length, ult = String.fromCharCode(64 + nC);
+    // encabezado con logo
+    try {
+      var img = wb.addImage({ base64: window.LOGO_NABLA, extension: "png" });
+      ws.addImage(img, { tl: { col: 0.15, row: 0.25 }, ext: { width: 175, height: 46 } });
+    } catch (e) {}
+    ws.mergeCells("D1:" + ult + "1"); ws.mergeCells("D2:" + ult + "2"); ws.mergeCells("D3:" + ult + "3");
+    ws.getCell("D1").value = "CAMBIOS DE MARCA · AVANCE DE PRODUCCIÓN";
+    ws.getCell("D1").font = { bold: true, size: 15, color: { argb: AZUL } };
+    var proy = $("proyecto").value.trim();
+    ws.getCell("D2").value = "Proyecto " + proy + "   ·   generado " + new Date().toLocaleString("es-GT", { day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" });
+    ws.getCell("D2").font = { size: 11, color: { argb: "FF374151" } };
+    ws.getCell("D3").value = "Avance: " + (ultimoArchivo || "—") + (fechaAvance ? " (" + fechaAvance.toLocaleDateString("es-GT") + ")" : "") +
+      "   ·   cambios de marca: " + (archivoCambios || "revisión de planos");
+    ws.getCell("D3").font = { size: 9, italic: true, color: { argb: GRIS } };
+    [1, 2, 3].forEach(function (r) { ws.getRow(r).height = r === 1 ? 24 : 16; });
+    for (var c = 1; c <= nC; c++) ws.getCell(4, c).border = { bottom: { style: "medium", color: { argb: NAR } } };
+    // resumen
+    var nElim = filasX.filter(function (f) { return f.tipo === "Marca anterior eliminada"; }).length;
+    var nCon = filasX.filter(function (f) { return f.conVieja; }).length;
+    ws.mergeCells("A6:" + ult + "6");
+    ws.getCell("A6").value = filasX.length + " cambios de marca  ·  " + nElim + " marcas anteriores eliminadas (renombradas o sumadas a otra)  ·  " +
+      (filasX.length - nElim) + " marcas partidas  ·  " + nCon + " con avance reportado con la marca anterior";
+    ws.getCell("A6").font = { bold: true, size: 11, color: { argb: AZUL } };
+    ws.mergeCells("A7:" + ult + "7");
+    ws.getCell("A7").value = "Marca anterior = la del plano viejo o la que reportó producción.  Marca vigente = la del modelo y el listado actual.  " +
+      "Las filas moradas tienen avance reportado con la marca anterior (ese avance ya se sumó a la marca vigente).";
+    ws.getCell("A7").font = { size: 9, color: { argb: GRIS } }; ws.getCell("A7").alignment = { wrapText: true, vertical: "top" };
+    ws.getRow(7).height = 26;
+    // tabla
+    var hr = ws.getRow(9);
+    cols.forEach(function (c, i) { hr.getCell(i + 1).value = c[0]; });
+    hr.height = 30;
+    hr.eachCell(function (cell) {
+      cell.font = { bold: true, color: { argb: "FFFFFFFF" }, size: 10 };
+      cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: AZUL } };
+      cell.alignment = { horizontal: "center", vertical: "middle", wrapText: true };
+    });
+    filasX.forEach(function (f, k) {
+      var vals = [k + 1, f.vieja, f.nueva, f.clase, f.tipo, f.queHacer, f.enModelo].concat(f.etapas).concat([f.conVieja || "—", f.envios || "—", f.estado]);
+      var row = ws.addRow(vals);
+      row.alignment = { vertical: "top", wrapText: true };
+      row.font = { size: 10 };
+      row.eachCell({ includeEmpty: true }, function (cell, ci) {
+        cell.border = { bottom: { style: "thin", color: { argb: "FFD9DCE1" } } };
+        if (ci === 1 || ci === 4 || ci === 7 || (ci > 7 && ci <= 7 + C.etapas.length)) cell.alignment = { horizontal: "center", vertical: "top" };
+        if (f.conVieja) cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: MOR } };
+      });
+      row.getCell(2).font = { size: 10, strike: f.tipo === "Marca anterior eliminada", color: { argb: GRIS } };
+      row.getCell(3).font = { size: 10, bold: true, color: { argb: AZUL } };
+      if (f.conVieja) row.getCell(8 + C.etapas.length).font = { size: 10, bold: true, color: { argb: MORT } };
+      var est = row.getCell(nC), ce = /completo/.test(f.estado) ? ["FFC6EFCE", "FF1E6B34"] : /parcial/.test(f.estado) ? ["FFFFEB9C", "FF7A5B00"] : /Sin|Pieza/.test(f.estado) ? ["FFF2F2F2", "FF4B5563"] : ["FFFFC7CE", "FF9C0006"];
+      est.fill = { type: "pattern", pattern: "solid", fgColor: { argb: ce[0] } }; est.font = { size: 10, bold: true, color: { argb: ce[1] } };
+    });
+    ws.autoFilter = { from: { row: 9, column: 1 }, to: { row: 9 + filasX.length, column: nC } };
+    ws.headerFooter.oddFooter = "&L&8NABLA Acero · Cambios de marca · Proyecto " + proy + "&R&8Página &P de &N";
+    var buf = await wb.xlsx.writeBuffer();
+    var nombre = "Cambios_de_marca_" + (proy || "proyecto") + "_" + new Date().toISOString().slice(0, 10) + ".xlsx";
+    var a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([buf], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }));
+    a.download = nombre; document.body.appendChild(a); a.click();
+    setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 4000);
+    estado("Descargado " + nombre + " · " + filasX.length + " cambios de marca.");
   }
 
   async function colorear(soloReleer) {
@@ -671,6 +770,15 @@
                       ultimo: envM.length ? envM[envM.length - 1] : "", reportado: lst.length > 0 });
       });
       var nombres = ["Sin avance"].concat(C.etapas.map(function (e) { return e.nombre; }));
+      // «Enviado»: todo lo despachado en un solo color (también lo reportado con una marca anterior)
+      var soloEnv = $("modoColor").value === "enviado";
+      if (soloEnv) {
+        var iD = idxDespacho() + 1, noEnv = [];
+        cubetas.forEach(function (l, i) { if (i !== iD) Array.prototype.push.apply(noEnv, l); });
+        cubetas = [noEnv, cubetas[iD]];
+        colores = [C.colorSinAvance, C.colorEnviado || C.etapas[iD - 1].color];
+        nombres = ["Sin enviar", "Enviado"];
+      }
       if (porEnvio) {
         cubetas = envCub;
         colores = [C.colorSinAvance].concat(L.coloresEnvios(envios, envSel));
@@ -682,7 +790,7 @@
       for (var c = 0; c < colores.length; c++) {
         if (cubetas[c].length) await API.viewer.setObjectState(selector(cubetas[c]), { color: L.rgba(colores[c], 255) });
       }
-      if (verCambios()) {
+      if (verCambios() && !soloEnv) {
         if (cubCambio.length) await API.viewer.setObjectState(selector(cubCambio), { color: L.rgba(C.colorCambioMarca || "#C39BD3", 255) });
         if (cubAntes.length) await API.viewer.setObjectState(selector(cubAntes), { color: L.rgba(C.colorMarcaAnterior || "#8E44AD", 255) });
       }
@@ -702,7 +810,7 @@
       var noEnc = Object.keys(sumas).filter(function (m) { return !indice[m] && !oculta(m); });
       if (porEnvio) noEnc = Object.keys(datosEnv.porMarca).filter(function (m) { return !indice[m] && !oculta(m); });
       ultimo = { resumen: resumen, noEnc: noEnc, cubetas: cubetas, colores: colores, ocultas: ocultas, visibles: visibles, modo: modo,
-                 porEnvio: porEnvio, nombres: nombres, env: { envios: envios, cubetas: envCub } };
+                 porEnvio: porEnvio, soloEnv: soloEnv, nombres: nombres, env: { envios: envios, cubetas: envCub } };
       await aplicarFiltro();
       pintarPanel();
       var hora = new Date().toLocaleTimeString("es-GT", { hour: "2-digit", minute: "2-digit" });
@@ -742,8 +850,17 @@
   var ICO_OJO = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z"/><circle cx="12" cy="12" r="3"/></svg>';
 
   // sección «Cambios de marca» de la leyenda (modo Etapa y modo Envío)
-  function htmlCambios() {
+  function htmlCambios(sinPintar) {
     var html = "";
+    // aviso: avance reportado con marcas que ya cambiaron
+    var va = Object.keys(viaAntes);
+    if (ultimo && va.length) {
+      html += '<div class="aviso" style="margin-top:10px;background:#f3e8fa;border-color:#d7bde2;color:#5b2c6f"><b>⚠ Hay avance reportado con marcas que cambiaron.</b> ' +
+        "Se sumó a la marca vigente del modelo:<br>" + va.slice(0, 10).map(function (m) {
+          return "· <b>" + Object.keys(viaAntes[m].de).join(", ") + "</b> → <b>" + m + "</b> (" +
+            Object.keys(viaAntes[m].porEtapa).map(function (k) { return k + " " + viaAntes[m].porEtapa[k]; }).join(", ") + ")";
+        }).join("<br>") + (va.length > 10 ? "<br>· … y " + (va.length - 10) + " más (ver Excel)" : "") + "</div>";
+    }
     if (ultimo && (cubAntes.length || cubCambio.length || Object.keys(antesDe).length)) {
       var kgA = cubAntes.reduce(function (a, x) { return a + (x.peso || 0); }, 0);
       var kgC = cubCambio.reduce(function (a, x) { return a + (x.peso || 0); }, 0);
@@ -755,8 +872,9 @@
       var ej = Object.keys(antesDe).filter(function (m) { return indice && indice[m]; }).slice(0, 3)
         .map(function (m) { return antesDe[m].join("/") + " → " + m; }).join(", ");
       html += '<div class="tit" style="margin-top:10px">Cambios de marca</div>' +
-        '<label class="chk" style="display:flex;align-items:center;gap:6px;font-size:12px;margin:2px 0 4px"><input type="checkbox" id="chkCambios"' +
-        (verCambios() ? " checked" : "") + "> Pintar en el modelo (tapa el color de etapa o envío)</label>" +
+        (sinPintar ? '<div class="ayudaSec" style="margin:2px 0 4px">En «Enviado» no se pinta de morado: lo enviado mantiene su color.</div>'
+          : '<label class="chk" style="display:flex;align-items:center;gap:6px;font-size:12px;margin:2px 0 4px"><input type="checkbox" id="chkCambios"' +
+        (verCambios() ? " checked" : "") + "> Pintar en el modelo (tapa el color de etapa o envío)</label>") +
         '<table class="ley"><tbody>' +
         fila(C.colorMarcaAnterior || "#8E44AD", "Avance reportado con marca anterior", cubAntes, kgA, "ant") +
         fila(C.colorCambioMarca || "#C39BD3", "Marca vigente que viene de otra marca", cubCambio, kgC, "cmb") +
@@ -881,8 +999,32 @@
     pintarPanel();
   }
 
+  function pintarLeyendaEnviado() {
+    var u = ultimo, cnt = [u.cubetas[0].length, u.cubetas[1].length];
+    var kg = u.cubetas.map(function (l) { return l.reduce(function (a, x) { return a + (x.peso || 0); }, 0); });
+    var kT = kg[0] + kg[1], pct = function (k) { return kT ? (100 * k / kT).toFixed(1) + "%" : ""; };
+    var fila = function (i) {
+      return '<tr' + (cnt[i] ? "" : ' class="vacia"') + '><td><span class="sw" style="background:' + u.colores[i] + '"></span>' + u.nombres[i] +
+        '</td><td class="num">' + cnt[i].toLocaleString("es-GT") + '</td><td class="num">' + ton(kg[i]) + '</td><td class="num">' + pct(kg[i]) +
+        '</td><td class="accs">' + (cnt[i] ? '<button class="ico" data-sel="' + i + '" title="Seleccionar en el modelo">' + ICO_SEL +
+        '</button><button class="ico" data-solo="' + i + '" title="Mostrar solo estas piezas">' + ICO_OJO + "</button>" : "") + "</td></tr>";
+    };
+    var html = '<div class="tit">Todo lo enviado</div>' +
+      '<div class="acum"><span class="en">Enviado</span><div class="bar"><span style="width:' + (kT ? (100 * kg[1] / kT).toFixed(1) : 0) + "%;background:" + u.colores[1] +
+      '"></span></div><span class="vl">' + pct(kg[1]) + " · " + ton(kg[1]) + " t · " + cnt[1] + " pzas</span></div>" +
+      '<table class="ley"><thead><tr><th>Estado</th><th class="num">Pzas</th><th class="num">Ton</th><th class="num">% peso</th><th></th></tr></thead><tbody>' +
+      fila(1) + fila(0) + '<tr class="tot"><td>Total en modelo</td><td class="num">' + (cnt[0] + cnt[1]).toLocaleString("es-GT") + '</td><td class="num">' + ton(kT) +
+      '</td><td class="num">100%</td><td class="accs"><button class="ico" id="btnTodo" title="Volver a mostrar todo el modelo">' + ICO_OJO + "</button></td></tr></tbody></table>" +
+      '<div class="nota" style="display:block">Incluye lo enviado con una marca anterior: se pinta como enviado en la marca vigente del modelo.</div>';
+    html += htmlCambios(true);
+    $("leyenda").innerHTML = html;
+    $("encTabla").innerHTML = "<th>Marca</th><th class='num'>Pzas</th><th class='num'>Ton</th>" +
+      C.etapas.map(function (e) { return "<th class='num' title='Piezas que ya pasaron por " + e.nombre + "'>" + e.nombre.slice(0, 3) + "</th>"; }).join("") + "<th></th>";
+  }
+
   function pintarLeyenda() {
     if (ultimo && ultimo.porEnvio) return pintarLeyendaEnvio();
+    if (ultimo && ultimo.soloEnv) return pintarLeyendaEnviado();
     var nombres = ["Sin avance"].concat(C.etapas.map(function (e) { return e.nombre; }));
     var colores = [C.colorSinAvance].concat(C.etapas.map(function (e) { return e.color; }));
     var cuentas = colores.map(function () { return 0; }), kgs = colores.map(function () { return 0; }), kgTot = 0, pzTot = 0;
@@ -1106,7 +1248,7 @@
     $("modoColor").value = v;
     Array.prototype.forEach.call(document.querySelectorAll("#grupoModo button"), function (b) { b.classList.toggle("act", b.dataset.m === v); });
   }
-  marcarModo(leerLocal("modoColor") === "envio" ? "envio" : "etapa");
+  marcarModo(/^(envio|enviado)$/.test(leerLocal("modoColor") || "") ? leerLocal("modoColor") : "etapa");
   $("grupoModo").addEventListener("click", function (ev) {
     var b = ev.target.closest("button"); if (!b || b.dataset.m === $("modoColor").value) return;
     marcarModo(b.dataset.m); guardarLocal("modoColor", b.dataset.m); verResaltar(); if (ultimo) colorear(false);
